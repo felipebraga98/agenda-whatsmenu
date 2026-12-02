@@ -102,7 +102,7 @@ function normalizaConfig(b, atual) {
   const c = {};
   c.horarios = {};
   for (let d = 0; d < 7; d++) c.horarios[d] = validaFaixas(b.horarios && b.horarios[d]);
-  c.passo = [15, 20, 30, 45, 60].includes(Number(b.passo)) ? Number(b.passo) : atual.passo;
+  c.passo = (Number(b.passo) >= 5 && Number(b.passo) <= 60 && Number(b.passo) % 5 === 0) ? Number(b.passo) : atual.passo; // 5, 10, 15 … 60
   c.vagas = n(b.vagas, 1, 20, atual.vagas);
   c.vagasEquipe = n(b.vagasEquipe, 0, 20, atual.vagasEquipe == null ? 2 : atual.vagasEquipe);
   c.maxPorDia = n(b.maxPorDia, 0, 200, atual.maxPorDia);
@@ -671,6 +671,7 @@ module.exports = async function handler(req, res) {
       if (r.status === 'aguardando' || r.status === 'pendente') {
         r.status = 'cancelado'; delete r.expirado;
         historico(r, 'Cliente', 'Cancelado pelo cliente');
+        r.motivoCancelamento = 'Cancelado pelo próprio cliente (link do e-mail)'; r.canceladoPor = 'Cliente'; r.canceladoEm = Date.now();
         r.canceladoPeloCliente = true;
         await salvar(r);
         try { await emailCliente('cancelado', r, c); } catch (e) {}
@@ -939,9 +940,17 @@ module.exports = async function handler(req, res) {
         const erro = horarioLivre(c, reservas, r.data, r.hora, r.id, true);
         if (erro) return res.status(409).json({ erro: 'Não dá para reativar: ' + erro.toLowerCase() });
       }
+      // cancelar pela equipe exige o motivo
+      let motivo = '';
+      if (novo === 'cancelado' && antes !== 'cancelado') {
+        motivo = limpa(b.motivo, 500);
+        if (motivo.length < 5) return res.status(400).json({ erro: 'Escreva o motivo do cancelamento (pelo menos 5 letras).' });
+        r.motivoCancelamento = motivo; r.canceladoPor = eu.nome; r.canceladoEm = Date.now();
+      }
+      if (antes === 'cancelado' && novo !== 'cancelado') { delete r.motivoCancelamento; delete r.canceladoPor; delete r.canceladoEm; }
       r.status = novo; r.statusPor = eu.nome; r.statusEm = Date.now();
       if (novo !== 'aguardando' || antes !== 'aguardando') delete r.emAtendimento;
-      historico(r, eu.nome, 'Status: ' + novo);
+      historico(r, eu.nome, 'Status: ' + novo + (motivo ? ' · Motivo: ' + motivo : ''));
       await salvar(r);
       if (novo === 'cancelado' && antes !== 'cancelado' && b.avisar) { try { await emailCliente('cancelado', r, c); } catch (e) {} }
       // não atendeu a ligação: e-mail para o cliente escolher um novo horário (uma vez por horário)
@@ -1057,7 +1066,8 @@ module.exports = async function handler(req, res) {
     }
 
     if (acao === 'bloqueio' && req.method === 'POST') {
-      // qualquer pessoa da equipe pode bloquear ou liberar um horário específico
+      // só administradores bloqueiam ou liberam horários e dias
+      if (!eu.admin) return res.status(403).json({ erro: 'Só administradores podem bloquear ou liberar horários.' });
       const b = lerBody(req);
       const data = limpa(b.data, 10), hora = limpa(b.hora, 5);
       if (!DATA_RE.test(data) || !(hora === '*' || HORA_RE.test(hora))) return res.status(400).json({ erro: 'Dia ou horário inválido.' });
