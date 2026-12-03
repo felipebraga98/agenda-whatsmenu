@@ -408,6 +408,68 @@ async function mandaWhats(r, c) {
   if (w.from) corpo.from = w.from;
   return touschat('POST', '/v1/message/send', corpo);
 }
+// ---------- webhooks da TousChat: aviso de cliente transferido ----------
+const TC_EV = 'agenda:tc:eventos', TC_RAW = 'agenda:tc:bruto', TC_CFG = 'agenda:tc:cfg';
+const TC_DEPS = 'agenda:tc:deps';
+const TC_CFG_PADRAO = { alertas: true, departamentos: 'Implantação' };
+async function tcConfig() {
+  let c; try { c = Object.assign({}, TC_CFG_PADRAO, JSON.parse((await redis(['GET', TC_CFG])) || '{}')); } catch (e) { c = Object.assign({}, TC_CFG_PADRAO); }
+  // o aviso agora é só para a Implantação: troca o padrão antigo ("Implantação, Suporte") salvo antes
+  if (semAcento(c.departamentos).replace(/\s/g, '') === 'implantacao,suporte') c.departamentos = 'Implantação';
+  return c;
+}
+const semAcento = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+// achata o JSON em "caminho.da.chave" -> valor (a TousChat pode mandar formatos diferentes por evento)
+function achata(o, pre, out, nivel) {
+  out = out || {}; nivel = nivel || 0;
+  if (o == null || nivel > 6) return out;
+  if (typeof o !== 'object') { out[pre || 'valor'] = o; return out; }
+  Object.keys(o).slice(0, 80).forEach((k) => { const ch = pre ? pre + '.' + k : k; if (o[k] && typeof o[k] === 'object') achata(o[k], ch, out, nivel + 1); else out[ch] = o[k]; });
+  return out;
+}
+function pega(f, testes) {
+  const ks = Object.keys(f);
+  for (const re of testes) { const k = ks.find((x) => re.test(x) && f[x] != null && String(f[x]).trim() !== ''); if (k) return String(f[k]).trim(); }
+  return '';
+}
+// formato real da TousChat: { eventType: "SESSION_NEW" | "SESSION_UPDATE", content: {sessão}, changeMetadata: { changes: [...] } }
+// transferência = SESSION_UPDATE com mudança de "DepartmentId"
+function eventoTousChatNativo(b) {
+  const s = b.content || {}, ct = s.contactDetails || {}, dep = s.departmentDetails || {}, ag = s.agentDetails || {};
+  const mud = ((b.changeMetadata || {}).changes || []).find((m) => /^departmentid$/i.test(String(m && m.property || '')));
+  const link = /^https:\/\/app\.tous\.chat\//.test(String(s.previewUrl || '')) ? String(s.previewUrl)
+    : (s.id ? 'https://app.tous.chat/redirect?type=SESSION&id=' + encodeURIComponent(String(s.id)) : '');
+  return {
+    tipo: limpa(b.eventType, 40), departamento: limpa(dep.name, 80), departamentoId: limpa(s.departmentId, 60),
+    deDepartamentoId: mud ? limpa(mud.previousValue, 60) : '',
+    atendente: limpa(ag.name || ag.fullName || ag.displayName || '', 80),
+    nome: limpa(ct.name, 80), telefone: String(ct.phonenumber || '').replace(/\D/g, '').slice(0, 15), telefoneFmt: limpa(ct.phonenumberFormatted, 30),
+    conversa: limpa(s.id, 60), protocolo: limpa(s.number, 30), link: link.slice(0, 300), versao: limpa(s.updatedAt, 40),
+    transferencia: (b.eventType === 'SESSION_UPDATE' && !!mud) || b.eventType === 'SESSION_NEW',
+  };
+}
+// tira do registro bruto o que não precisamos guardar (e-mail e texto da última mensagem)
+function brutoSemDados(b) {
+  try {
+    const x = JSON.parse(JSON.stringify(b || {}));
+    if (x.content) { delete x.content.lastMessageText; if (x.content.contactDetails) delete x.content.contactDetails.email; }
+    return JSON.stringify(x).slice(0, 4000);
+  } catch (e) { return ''; }
+}
+function eventoTousChat(b) {
+  if (b && b.eventType && b.content && typeof b.content === 'object') return eventoTousChatNativo(b);
+  const f = achata(b);
+  const tipo = pega(f, [/^(event|eventtype|event_type|type|action|evento|tipo)$/i, /(^|\.)(event|eventtype|type|action)$/i]);
+  const departamento = pega(f, [/(department|departamento|sector|setor|queue|fila|team|equipe)[^.]*\.?(name|nome|title)$/i, /(department|departamento|sector|setor|queue|fila)(name|nome)?$/i, /(to|destino|target)[^.]*\.(department|sector|queue|team)/i]);
+  const atendente = pega(f, [/(agent|attendant|atendente|operator|assigned|user|responsavel)[^.]*\.?(name|nome)$/i]);
+  const nome = pega(f, [/(contact|contato|customer|cliente|client|lead)[^.]*\.?(name|nome|pushname|displayname)$/i, /^(name|nome|pushname)$/i]);
+  const telefone = pega(f, [/(contact|contato|customer|cliente)[^.]*\.?(phone|telefone|number|numero|whatsapp|wa_id)$/i, /(phone|telefone|whatsapp|wa_id)$/i, /^(from|number)$/i]);
+  const conversa = pega(f, [/(conversation|conversa|chat|ticket|session|attendance|atendimento)[^.]*\.?(id)$/i, /^id$/]);
+  const txt = semAcento(tipo + ' ' + departamento);
+  const transferencia = /transf|assign|atribu|queue|fila|department|departamento|sector|setor|attend|ticket|redirect|direcion/.test(txt) || !!departamento;
+  return { tipo, departamento, atendente, nome, telefone, conversa, transferencia };
+}
+
 /** Manda o aviso X minutos antes de cada atendimento (uma vez por agendamento). */
 async function enviarWhats(c, reservas) {
   const w = c.whats || {};
@@ -708,6 +770,32 @@ module.exports = async function handler(req, res) {
       const enviados = await enviarLembretes(c, todas);
       const whats = await enviarWhats(c, todas).catch(() => 0);
       return res.status(200).json({ ok: true, enviados, whats });
+    }
+
+    // ===== Webhook da TousChat (protegido pela mesma chave da IA, na URL) =====
+    if (acao === 'touschat-webhook') {
+      const chave = chaveRecebida(req, camposIA(req));
+      const certa = await redis(['GET', CHAVE_IA]);
+      if (!certa || !chave || chave !== certa) return res.status(401).json({ ok: false, erro: 'Chave inválida.' });
+      if (req.method === 'GET') return res.status(200).json({ ok: true, msg: 'Webhook da agenda WhatsMenu funcionando.' });
+      let b = lerBody(req); if (Array.isArray(b)) b = b[0] || {};
+      await redis(['LPUSH', TC_RAW, JSON.stringify({ quando: Date.now(), corpo: brutoSemDados(b) })]);
+      await redis(['LTRIM', TC_RAW, '0', '19']);
+      const ev = eventoTousChat(b || {});
+      // guarda o nome de cada departamento (para mostrar "veio de Suporte")
+      if (ev.departamentoId && ev.departamento) await redis(['HSET', TC_DEPS, ev.departamentoId, ev.departamento]);
+      if (ev.transferencia) {
+        // a TousChat pode reenviar o mesmo aviso: só registra uma vez por sessão + departamento + horário
+        const marca = ev.conversa ? 'agenda:tc:visto:' + crypto.createHash('sha1').update(ev.conversa + '|' + ev.departamentoId + '|' + ev.versao).digest('hex').slice(0, 20) : '';
+        if (!marca || (await redis(['SET', marca, '1', 'NX', 'EX', '86400'])) === 'OK') {
+          if (ev.deDepartamentoId) ev.deDepartamento = limpa((await redis(['HGET', TC_DEPS, ev.deDepartamentoId])) || '', 80);
+          delete ev.departamentoId; delete ev.deDepartamentoId; delete ev.versao;
+          ev.id = crypto.randomBytes(6).toString('hex'); ev.quando = Date.now();
+          await redis(['LPUSH', TC_EV, JSON.stringify(ev)]);
+          await redis(['LTRIM', TC_EV, '0', '99']);
+        }
+      }
+      return res.status(200).json({ ok: true });
     }
 
     // ===== IA da TousChat: consultar horários e agendar (protegido pela chave) =====
@@ -1123,9 +1211,72 @@ module.exports = async function handler(req, res) {
       return res.status(200).json({ chave: await chaveIA(!!nova), site: siteAgenda() });
     }
 
-    // ---------- TousChat (só administradores) ----------
-    if (acao === 'touschat-modelos' || acao === 'touschat-teste') {
+    // ---------- TousChat: avisos de cliente transferido (qualquer pessoa da equipe) ----------
+    // ficha do cliente para o cartão "Cliente transferido": agendamentos e Carteira de Implantação pelo telefone
+    if (acao === 'touschat-ficha' && req.method === 'GET') {
+      const fim = String(param(req, 'tel') || '').replace(/\D/g, '').slice(-8);
+      if (fim.length < 8) return res.status(200).json({ reservas: [], carteira: [] });
+      const mesmo = (t) => String(t || '').replace(/\D/g, '').slice(-8) === fim;
+      const hoje = hojeBR();
+      const reservas = (await todasReservas()).filter((r) => mesmo(r.whatsapp) && !(r.status === 'pendente' && (r.expiraEm || 0) < Date.now()))
+        .sort((a, b) => (b.data + b.hora).localeCompare(a.data + a.hora)).slice(0, 4)
+        .map((r) => ({ id: r.id, nome: r.nome, loja: r.loja || '', data: r.data, hora: r.hora, rotulo: dataBonita(r.data), status: r.status, consultor: r.consultorNome || '', futuro: r.data >= hoje }));
+      let carteira = [];
+      try {
+        const arr = (await redis(['HGETALL', 'impl:clientes'])) || [];
+        for (let i = 0; i < arr.length; i += 2) {
+          try { const x = JSON.parse(arr[i + 1]); if (mesmo(x.telefone)) carteira.push({ email: x.email || '', status: x.status || '', falta: String(x.falta || '').slice(0, 160), dataEntrada: x.dataEntrada || '' }); } catch (e) {}
+        }
+      } catch (e) {}
+      return res.status(200).json({ reservas, carteira: carteira.slice(0, 3) });
+    }
+    if (acao === 'touschat-eventos' && req.method === 'GET') {
+      const cfgTc = await tcConfig();
+      if (!cfgTc.alertas) return res.status(200).json({ eventos: [], agora: Date.now(), ativo: false });
+      const desde = Number(param(req, 'desde')) || (Date.now() - 30 * 60e3);
+      const filtros = String(cfgTc.departamentos || '').split(',').map((x) => semAcento(x).trim()).filter(Boolean);
+      const lista = ((await redis(['LRANGE', TC_EV, '0', '99'])) || []).map((x) => { try { return JSON.parse(x); } catch (e) { return null; } })
+        .filter((e) => e && e.quando > desde && (!filtros.length || !e.departamento || filtros.some((f) => semAcento(e.departamento).includes(f))));
+      return res.status(200).json({ eventos: lista.slice(0, 20), agora: Date.now(), ativo: true });
+    }
+    if (acao === 'touschat-alertas') {
       if (!eu.admin) return res.status(403).json({ erro: 'Só administradores.' });
+      if (req.method === 'PUT' || req.method === 'POST') {
+        const b = lerBody(req);
+        const nova = { alertas: b.alertas !== false, departamentos: limpa(b.departamentos, 200) };
+        await redis(['SET', TC_CFG, JSON.stringify(nova)]);
+      }
+      const bruto = ((await redis(['LRANGE', TC_RAW, '0', '9'])) || []).map((x) => { try { return JSON.parse(x); } catch (e) { return null; } }).filter(Boolean);
+      return res.status(200).json({ config: await tcConfig(), url: (siteAgenda() === 'https://agenda-whatsmenu.vercel.app' ? 'https://' + (req.headers['x-forwarded-host'] || req.headers.host) : siteAgenda()).replace(/\/+$/, '') + '/api/agendamento?acao=touschat-webhook&chave=' + (await chaveIA(false)), recebidos: bruto });
+    }
+    if (acao === 'touschat-enviar' && req.method === 'POST') {
+      if (!touschatToken()) return res.status(400).json({ erro: 'A TousChat ainda não está conectada (falta o TOUSCHAT_TOKEN no Vercel). Peça para um administrador configurar.' });
+      const b = lerBody(req);
+      const raw = await redis(['HGET', K.reservas, limpa(b.id, 30)]);
+      if (!raw) return res.status(404).json({ erro: 'Agendamento não encontrado.' });
+      const r = JSON.parse(raw);
+      const to = telefoneWhats(r.whatsapp);
+      if (!to) return res.status(400).json({ erro: 'O WhatsApp desse cliente está incompleto ou inválido.' });
+      const templateId = limpa(b.templateId, 60).replace(/[^a-z0-9-]/gi, '');
+      if (!templateId) return res.status(400).json({ erro: 'Escolha o modelo de mensagem.' });
+      const parameters = {};
+      Object.keys(b.parameters || {}).slice(0, 20).forEach((k) => { parameters[limpa(k, 40)] = limpa(b.parameters[k], 500); });
+      const corpo = { to, body: { templateId }, options: { hiddenSession: false } };
+      if (Object.keys(parameters).length) corpo.body.parameters = parameters;
+      if (c.whats && c.whats.from) corpo.from = c.whats.from;
+      try {
+        const j = await touschat('POST', '/v1/message/send', corpo);
+        historico(r, eu.nome, 'Mensagem enviada pela TousChat (modelo "' + limpa(b.templateNome, 80) + '")' + (j && j.status ? ' · ' + j.status : ''));
+        await salvar(r);
+        return res.status(200).json({ ok: true, status: j && j.status, reserva: paraEquipe(r, c) });
+      } catch (e) {
+        return res.status(e.status === 401 || e.status === 403 ? 400 : 502).json({ erro: (e.status === 401 || e.status === 403) ? 'A TousChat recusou o token. Peça para um administrador atualizar o TOUSCHAT_TOKEN no Vercel.' : 'TousChat: ' + e.message });
+      }
+    }
+
+    // ---------- TousChat: modelos (qualquer pessoa da equipe) e teste (só administradores) ----------
+    if (acao === 'touschat-modelos' || acao === 'touschat-teste') {
+      if (acao === 'touschat-teste' && !eu.admin) return res.status(403).json({ erro: 'Só administradores.' });
       if (!touschatToken()) return res.status(400).json({ erro: 'Falta colocar o TOUSCHAT_TOKEN nas variáveis de ambiente do Vercel (e fazer um novo deploy).', semToken: true });
       try {
         if (acao === 'touschat-modelos') {
